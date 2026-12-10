@@ -6,6 +6,23 @@ workflows:
     environment:
       xcode: latest
     scripts:
+      - name: Replace std::format with fmt::format (iOS 15/16.0 support)
+        script: |
+          curl -L https://github.com/fmtlib/fmt/archive/refs/tags/10.2.1.tar.gz -o fmt.tar.gz
+          tar -xzf fmt.tar.gz
+          cp -r fmt-10.2.1/include/fmt Dumper/fmt
+          python3 - << 'EOF'
+          import os
+          for root, _, files in os.walk("Dumper"):
+              for f in files:
+                  if f.endswith((".cpp", ".h", ".hpp", ".mm")):
+                      p = os.path.join(root, f)
+                      s = open(p, "r", encoding="utf-8", errors="ignore").read()
+                      if "<format>" in s or "std::format" in s:
+                          s = s.replace("#include <format>", '#define FMT_HEADER_ONLY\n#include "fmt/format.h"')
+                          s = s.replace("std::format(", "fmt::format(")
+                          open(p, "w", encoding="utf-8").write(s)
+          EOF
       - name: Build Dumper dylib
         script: |
           xcodebuild \
@@ -15,8 +32,8 @@ workflows:
             -sdk iphoneos \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
-            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
-            OTHER_CPLUSPLUSFLAGS='$(inherited) -D_LIBCPP_DISABLE_AVAILABILITY' \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            HEADER_SEARCH_PATHS='$(inherited) $(SRCROOT)/Dumper' \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
