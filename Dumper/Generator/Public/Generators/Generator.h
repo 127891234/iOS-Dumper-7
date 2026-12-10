@@ -48,7 +48,10 @@ private:
 	static inline bool bDumepdEditorOnlyMetadata = false;
 
 public:
-    static void InitEngineCore();
+    // Returns false if engine core init failed (e.g. GObjects/GNames not
+    // found for this game). Callers must abort the dump in that case
+    // instead of continuing into Generate(), which would crash the game.
+    static bool InitEngineCore();
     static void InitInternal();
 
 private:
