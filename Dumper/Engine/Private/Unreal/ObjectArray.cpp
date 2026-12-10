@@ -355,9 +355,12 @@ void ObjectArray::Init(bool bScanAllMemory, const char* const ModuleName)
 
     if (GObjects == nullptr)
     {
-        LogError("GObjects couldn't be found!");
-        sleep(3);
-        exit(1);
+        // Do NOT exit() here: this code runs inside the game process, so
+        // exit(1) kills the game and looks like an injection crash.
+        // Leave GObjects null and let the caller (Generator::InitEngineCore)
+        // abort the dump gracefully instead, so the game keeps running.
+        LogError("GObjects couldn't be found! Aborting dump, game will keep running.");
+        return;
     }
 }
 
