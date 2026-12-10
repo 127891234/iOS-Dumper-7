@@ -7,10 +7,18 @@ workflows:
       xcode: latest
     scripts:
       - name: Replace std::format with fmt::format (iOS 15/16.0 support)
+        # fmt 10.2.1 breaks on Xcode 26.4+ / 27 (Apple Clang 21+):
+        # "call to consteval function 'fmt::basic_format_string' is not a
+        # constant expression" in fmt/format-inl.h.
+        # fmt 12.1 fixed compilation with clang 21 and made
+        # FMT_USE_CONSTEVAL configurable, so upgrade to 12.2.1 and force
+        # FMT_USE_CONSTEVAL=0 (runtime format checking) as a belt-and-braces
+        # guard for newer Apple Clang. Do NOT just add -DFMT_USE_CONSTEVAL=0
+        # to fmt 10.2.1: that version uses FMT_CONSTEVAL, not this macro.
         script: |
-          curl -L https://github.com/fmtlib/fmt/archive/refs/tags/10.2.1.tar.gz -o fmt.tar.gz
+          curl -L https://github.com/fmtlib/fmt/archive/refs/tags/12.2.1.tar.gz -o fmt.tar.gz
           tar -xzf fmt.tar.gz
-          cp -r fmt-10.2.1/include/fmt Dumper/fmt
+          cp -r fmt-12.2.1/include/fmt Dumper/fmt
           python3 - << 'EOF'
           import os
           for root, _, files in os.walk("Dumper"):
@@ -19,7 +27,7 @@ workflows:
                       p = os.path.join(root, f)
                       s = open(p, "r", encoding="utf-8", errors="ignore").read()
                       if "<format>" in s or "std::format" in s:
-                          s = s.replace("#include <format>", '#define FMT_HEADER_ONLY\n#include "fmt/format.h"')
+                          s = s.replace("#include <format>", '#define FMT_HEADER_ONLY\n#define FMT_USE_CONSTEVAL 0\n#include "fmt/format.h"')
                           s = s.replace("std::format(", "fmt::format(")
                           open(p, "w", encoding="utf-8").write(s)
           EOF
