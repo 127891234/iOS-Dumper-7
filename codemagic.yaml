@@ -11,7 +11,7 @@ workflows:
           xcodebuild \
             -project Dumper.xcodeproj \
             -target Dumper \
-            -configuration Release \
+            -configuration Debug \
             -sdk iphoneos \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
@@ -20,5 +20,5 @@ workflows:
             CODE_SIGNING_ALLOWED=NO \
             SYMROOT="$CM_BUILD_DIR/build"
     artifacts:
-      - build/Release-iphoneos/*.dylib
-      - build/Release-iphoneos/*.framework
+      - build/Debug-iphoneos/*.dylib
+      - build/Debug-iphoneos/*.framework
