@@ -1,0 +1,24 @@
+workflows:
+  ios-dumper-build:
+    name: Build iOS-Dumper-7
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build Dumper dylib
+        script: |
+          xcodebuild \
+            -project Dumper.xcodeproj \
+            -scheme Dumper \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            SYMROOT="$CM_BUILD_DIR/build"
+    artifacts:
+      - build/Release-iphoneos/*.dylib
+      - build/Release-iphoneos/*.framework
