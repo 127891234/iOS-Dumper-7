@@ -10,7 +10,7 @@ workflows:
         script: |
           xcodebuild \
             -project Dumper.xcodeproj \
-            -scheme Dumper \
+            -target Dumper \
             -configuration Release \
             -sdk iphoneos \
             ARCHS=arm64 \
