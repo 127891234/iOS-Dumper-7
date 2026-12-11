@@ -47,6 +47,15 @@ private:
 private:
 	static bool InitializeNameArray(uint8_t* NameArray);
 	static bool InitializeNamePool(uint8_t* NamePool);
+	/* Valorant-style custom sharded FNamePool (no Blocks[]): resolve
+	 * names through the game's own entry getter instead of the pool walk.
+	 * See the implementation comment in NameArray.cpp. */
+	static bool TryInitValorantNamePool(uint8_t* GNamesFieldAddr);
+
+	/* True when names are resolved through the game's own entry getter
+	 * (Valorant-style custom sharded pool). GetNumChunks() returns -1
+	 * in that case so PostInit() takes the default FNameBlockOffsetBits. */
+	static inline bool bUseValorantNamePool = false;
 
 public:
 	/* (1) Per-FNameEntry content decryption (default: identity).

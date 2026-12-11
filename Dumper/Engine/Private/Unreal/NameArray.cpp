@@ -1,7 +1,8 @@
 #include <iostream>
 #include <string>
 #include <vector>
-#include <cstdio> 
+#include <cstdio>
+#include <cstring>
 
 #include "Unreal/ObjectArray.h"
 #include "Unreal/NameArray.h"
@@ -778,6 +779,202 @@ static uint8* ScanPageForFNamePool(uint8* RawAddr)
     return nullptr;
 }
 
+/* Valorant-style custom sharded FNamePool (CodeV 1.26.0, reverse-engineered
+ * 2026-12-11 from the decrypted binary — this build IS the running game:
+ * StringRef file offset 0x44cad48 matches, and the pool-field ADRP page
+ * 0x10a09c000 + 0x330 == the dumper's resolved GNames offset 0xA09C330).
+ *
+ * The pool is NOT a standard UE Blocks[] pool. The game resolves a name
+ * (FName: low32 = ComparisonIndex, high32 = Number) in the function right
+ * after the ERROR_NAME_SIZE_EXCEEDED string function (CodeV file offset
+ * 0x44cad88; TryFindNamePool already locates its ADRP+LDR). Its logic:
+ *   high16 = (ComparisonIndex >> 16) & 0xFFFF; low16 = ComparisonIndex & 0xFFFF
+ *   sel = *(uint32*)(pool page + 0x330)   <- the address TryFindNamePool resolves
+ *   if (sel != 0 && *(uint32*)(pool + 0x100E8 + high16*4) != 0)
+ *       table = *(uint64*)(pool + 0x180E8 + high16*8)
+ *   else if (high16 != 0)
+ *       table = *(uint64*)(pool + 0xD0 + high16*8)
+ *   else
+ *       table = *(uint64*)(pool + 0xD0) ^ *(uint64*)(pool + 0x100D0)  // XOR decryption
+ *   entry = table + (low16 << 1)
+ *   header = *(uint16*)entry; length = header >> 6; wide = header & 1;
+ *   chars follow at entry + 2.
+ * So the standard Blocks[] / 'None' detection and the page scan can never
+ * match — the pool has no Blocks[] at all, and the +0x80..+0xA0 "fragments"
+ * the probe dumped are tiny 0x408xx values, not pointer fragments.
+ *
+ * Instead of replicating that lookup (which needs the heap pool pointer,
+ * held in a version-specific singleton global), use the game's own
+ * entry getter: the small function just *before* the error-string
+ * function (CodeV 0x44c9b30) that takes an FName and returns the
+ * FNameEntry* directly. Find it by scanning backwards from the string
+ * ref for the same ADRP+LDR pattern (to the GNames page), then back to
+ * its prologue. Validate it by calling it with FName 0 (ComparisonIndex
+ * 0 == "None") and checking the returned entry spells "None". Then
+ * install it as ByIndex, so every FName resolution in the dumper goes
+ * through the game's own lookup. FNameEntry::GetStr reads the entry the
+ * standard way (header uint16, len = header>>6, wide = bit 0, chars at
+ * +2), which matches the game's own format exactly.
+ *
+ * The call is safe: the getter only reads the pool tables (via its
+ * singleton accessor, already initialized by dump time) and takes no
+ * writable input. We always pass a valid scratch buffer in x1, so even
+ * if the pattern matched the sibling ToString-style function (which
+ * takes an out buffer in x1 and returns a status) instead of the entry
+ * getter, the call cannot crash — it just fills the scratch buffer,
+ * which the validation then detects and rejects.
+ * All reads are IsBadReadPtr-guarded; nothing here writes game memory. */
+
+/* The game's own FNameEntry getter: uint8* GetNameEntry(uint64 FName).
+ * Takes the FName in x0 (low32 = ComparisonIndex, high32 = Number) and
+ * returns the FNameEntry*. The second arg is a scratch buffer, passed so
+ * the call is safe even if the matched function is the buffer-style
+ * sibling (it ignores x1). Set by TryInitValorantNamePool after
+ * validation; used by the custom ByIndex below. */
+static uint8* (*ValorantGetNameEntry)(uint64_t FName, void* Scratch) = nullptr;
+static char ValorantScratch[256];
+
+bool NameArray::TryInitValorantNamePool(uint8* GNamesFieldAddr)
+{
+    if (!GNamesFieldAddr || IsBadReadPtr(GNamesFieldAddr)) return false;
+
+    // Re-find the same string anchor TryFindNamePool used.
+    uintptr_t StringRefAddr = FindByStringInAllSections(TEXT("ERROR_NAME_SIZE_EXCEEDED"));
+    if (!StringRefAddr)
+        StringRefAddr = FindByStringInAllSections("ERROR_NAME_SIZE_EXCEEDED");
+    if (!StringRefAddr)
+    {
+        LogError("[ValorantNamePool] ERROR_NAME_SIZE_EXCEEDED string ref not found");
+        return false;
+    }
+
+    // The GNames page: the field sits at page + LDR offset (0x330 in this
+    // build). The page is the field address with the low 12 bits cleared.
+    const uintptr_t GNamesPage = reinterpret_cast<uintptr_t>(GNamesFieldAddr) & ~0xFFF;
+    const uintptr_t FieldOffset = reinterpret_cast<uintptr_t>(GNamesFieldAddr) - GNamesPage;
+
+    constexpr uint32_t MaskADRP = 0x9F000000;
+    constexpr uint32_t OpcodeADRP = 0x90000000;
+    constexpr uint32_t MaskLDR = 0xFFC00000;
+    constexpr uint32_t OpcodeLDR64 = 0xF9400000;
+    constexpr uint32_t OpcodeLDR32 = 0xB9400000;
+
+    auto AdrpPage = [](uintptr AdrpAddr, uint32 AdrpInst) -> uintptr
+    {
+        int32_t immlo = (AdrpInst >> 29) & 0x3;
+        int32_t immhi = (AdrpInst >> 5) & 0x7FFFF;
+        int64_t imm = (immhi << 2) | immlo;
+        if (imm & 0x100000) imm |= ~0xFFFFF;
+        return (AdrpAddr & ~0xFFF) + (imm << 12);
+    };
+
+    // Scan BACKWARDS from the string ref for the entry getter's ADRP+LDR.
+    // The getter lives just before the error-string function; the
+    // ToString-style lookup lives after it, so backwards finds the getter.
+    constexpr int32_t BackScanRange = 0x1000;
+    uintptr_t GetterAdrpAddr = 0;
+    const uintptr_t ImageBase = GetModuleBase();
+    for (int32_t i = 4; i <= BackScanRange; i += 4)
+    {
+        uintptr_t Cur = StringRefAddr - i;
+        if (Cur < ImageBase) break;
+        if (IsBadReadPtr(Cur)) continue;
+        uint32_t Inst = *reinterpret_cast<uint32_t*>(Cur);
+        if ((Inst & MaskADRP) != OpcodeADRP) continue;
+        const int AdrpRd = Inst & 0x1F;
+        if (AdrpRd == 31) continue;
+        if (AdrpPage(Cur, Inst) != GNamesPage) continue;
+        // The next 1-4 instructions must hold an LDR (same base reg)
+        // whose target is exactly the resolved GNames field.
+        for (int k = 4; k <= 16; k += 4)
+        {
+            uintptr_t Next = Cur + k;
+            if (IsBadReadPtr(Next)) continue;
+            uint32_t NextInst = *reinterpret_cast<uint32_t*>(Next);
+            if ((NextInst & MaskLDR) != OpcodeLDR64 && (NextInst & MaskLDR) != OpcodeLDR32)
+                continue;
+            if (((NextInst >> 5) & 0x1F) != AdrpRd) continue;
+            const uint32_t Imm12 = (NextInst >> 10) & 0xFFF;
+            const uint32_t Scale = ((NextInst & MaskLDR) == OpcodeLDR64) ? 8 : 4;
+            if (Imm12 * Scale != FieldOffset) continue;
+            GetterAdrpAddr = Cur;
+            break;
+        }
+        if (GetterAdrpAddr) break;
+    }
+    if (!GetterAdrpAddr)
+    {
+        LogError("[ValorantNamePool] no ADRP+LDR to the GNames field found before the string ref");
+        return false;
+    }
+    LogInfo("[ValorantNamePool] getter ADRP at %p (0x%lX bytes before string ref)", (void*)GetterAdrpAddr, (unsigned long)(StringRefAddr - GetterAdrpAddr));
+
+    // Find the function start: scan back from the ADRP for a prologue
+    // (pre-indexed STP, or SUB sp, sp, #imm). The getter's prologue in
+    // CodeV is `stp x20, x19, [sp, #-0x20]!` 0x18 bytes before its ADRP.
+    auto IsPrologue = [](uint32 Inst) -> bool
+    {
+        if ((Inst & 0xFFC00000) == 0xA9800000) return true; // STP (pre-index)
+        if ((Inst & 0xFF000000) == 0xD1000000 && (Inst & 0x1F) == 31 && ((Inst >> 5) & 0x1F) == 31) return true; // SUB sp, sp, #imm
+        return false;
+    };
+    uintptr_t GetterFunc = 0;
+    for (int32_t i = 4; i <= 0x80; i += 4)
+    {
+        uintptr_t Cur = GetterAdrpAddr - i;
+        if (Cur < ImageBase) break;
+        if (IsBadReadPtr(Cur)) continue;
+        if (IsPrologue(*reinterpret_cast<uint32_t*>(Cur))) { GetterFunc = Cur; break; }
+    }
+    if (!GetterFunc)
+    {
+        LogError("[ValorantNamePool] could not find getter function prologue");
+        return false;
+    }
+    LogInfo("[ValorantNamePool] getter function at %p", (void*)GetterFunc);
+
+    // Validate: call it with FName 0 (ComparisonIndex 0 == "None") and a
+    // valid scratch buffer in x1. The entry getter returns the entry*;
+    // the ToString-style sibling returns a status and fills the buffer.
+    memset(ValorantScratch, 0, sizeof(ValorantScratch));
+    auto Candidate = reinterpret_cast<uint8* (*)(uint64_t, void*)>(GetterFunc);
+    uint8* Ret = Candidate(0, ValorantScratch);
+    bool bIsEntryGetter = false;
+    if (Ret && !IsBadReadPtr(Ret) && !IsBadReadPtr(Ret + 6))
+    {
+        const uint16 Header = *reinterpret_cast<uint16*>(Ret);
+        if ((Header >> 6) == 4 && !(Header & 0x1) && memcmp(Ret + 2, "None", 4) == 0)
+            bIsEntryGetter = true;
+    }
+    if (!bIsEntryGetter)
+    {
+        if (memcmp(ValorantScratch, "None", 4) == 0)
+            LogError("[ValorantNamePool] candidate at %p is the buffer-style ToString, not the entry getter (scratch='None', ret=%p); not usable as ByIndex", (void*)GetterFunc, (void*)Ret);
+        else
+            LogError("[ValorantNamePool] candidate at %p did not return a 'None' entry (ret=%p, scratch='%.4s')", (void*)GetterFunc, (void*)Ret, ValorantScratch);
+        return false;
+    }
+    LogSuccess("[ValorantNamePool] validated: getter at %p returns 'None' entry for FName 0 (entry %p)", (void*)GetterFunc, (void*)Ret);
+
+    // Install it as the name resolver. Number = 0: the base name.
+    // FName::ToString appends the _Number suffix separately via GetNumber().
+    ValorantGetNameEntry = Candidate;
+    ByIndex = [](void* /*NamesArray*/, int32 ComparisonIndex, int32 /*NamePoolBlockOffsetBits*/) -> void*
+    {
+        if (!ValorantGetNameEntry) return nullptr;
+        return (void*)ValorantGetNameEntry((uint64_t)(uint32_t)ComparisonIndex, ValorantScratch);
+    };
+    NameEntryStride = 2;
+    Off::InSDK::NameArray::FNameEntryStride = 2;
+    Settings::Internal::bUseNamePool = true;
+    bUseValorantNamePool = true;
+    // Standard header-size-2 entry reader (header uint16, len = header>>6,
+    // wide = bit 0, chars at +2) — matches the game's own format exactly.
+    FNameEntry::Init(nullptr, 2);
+    LogSuccess("[ValorantNamePool] custom sharded FNamePool initialized (getter %p)", (void*)GetterFunc);
+    return true;
+}
+
 static void DumpFNamePoolProbe(uint8* RawAddr)
 {
     if (!RawAddr || IsBadReadPtr(RawAddr)) return;
@@ -907,6 +1104,17 @@ bool NameArray::TryInit(bool bIsTestOnly)
                 return true;
             }
         }
+
+        // Valorant-style custom sharded pool (no Blocks[]): the resolved
+        // address is a 32-bit field, not the pool base, so neither the
+        // standard init nor the page scan can match it. Use the game's
+        // own entry getter to resolve names instead.
+        if (NameArray::TryInitValorantNamePool(DecryptedAddr))
+        {
+            GNames = DecryptedAddr;
+            Settings::Internal::bUseNamePool = true;
+            return true;
+        }
     }
 
     //GNames = nullptr;
@@ -1009,6 +1217,17 @@ bool NameArray::TryInit(int32 OffsetOverride, bool bIsNamePool, const char* cons
                 Settings::Internal::bUseNamePool = true;
                 return true;
             }
+        }
+
+        // Valorant-style custom sharded pool (no Blocks[]): the resolved
+        // address is a 32-bit field, not the pool base, so neither the
+        // standard init nor the page scan can match it. Use the game's
+        // own entry getter to resolve names instead.
+        if (NameArray::TryInitValorantNamePool(DecryptedAddr))
+        {
+            GNames = DecryptedAddr;
+            Settings::Internal::bUseNamePool = true;
+            return true;
         }
     }
 
@@ -1116,6 +1335,12 @@ void NameArray::PostInit()
  * count adjacent to NumElements). That path doesn't have Blocks[] to walk. */
 int32 NameArray::GetNumChunks()
 {
+    // Valorant-style custom sharded pool has no Blocks[]; there is no
+    // chunk count to report. Return -1 so PostInit() takes the default
+    // FNameBlockOffsetBits (the custom ByIndex ignores it anyway).
+    if (bUseValorantNamePool)
+        return -1;
+
     if (!Settings::Internal::bUseNamePool)
         return *reinterpret_cast<int32*>(GNames + Off::NameArray::MaxChunkIndex);
 
