@@ -29,7 +29,11 @@ void StartDump()
     auto t_1 = std::chrono::high_resolution_clock::now();
     
     LogSuccess("Started Generation [Dumper-7]!\n");
-    Generator::InitEngineCore();
+    if (!Generator::InitEngineCore())
+    {
+        LogError("Dump aborted: engine core could not be initialized for this game (see log above). Game will keep running, no SDK was generated.\n");
+        return;
+    }
     Generator::InitInternal();
     
     if (Settings::Generator::GameName.empty() && Settings::Generator::GameVersion.empty())
