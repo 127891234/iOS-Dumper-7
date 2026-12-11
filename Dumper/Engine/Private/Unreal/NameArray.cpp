@@ -871,7 +871,11 @@ bool NameArray::TryInitValorantNamePool(uint8* GNamesFieldAddr)
     // Scan BACKWARDS from the string ref for the entry getter's ADRP+LDR.
     // The getter lives just before the error-string function; the
     // ToString-style lookup lives after it, so backwards finds the getter.
-    constexpr int32_t BackScanRange = 0x1000;
+    // Range is 0x2000: in CodeV the getter's ADRP is 0x1200 bytes before
+    // the string ref (0x1000 was too short and found nothing — the
+    // 2026-12-11 02:07 run proved it), and the next same-field candidate
+    // is at 0x2384, so 0x2000 keeps the getter the unique first match.
+    constexpr int32_t BackScanRange = 0x2000;
     uintptr_t GetterAdrpAddr = 0;
     const uintptr_t ImageBase = GetModuleBase();
     for (int32_t i = 4; i <= BackScanRange; i += 4)
