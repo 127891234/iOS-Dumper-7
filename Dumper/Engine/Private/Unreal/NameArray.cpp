@@ -662,6 +662,80 @@ bool NameArray::TryFindNamePool()
     return false;
 }
 
+/* A real FNamePool's Blocks[0] chunk starts with the "None" entry.
+ * Lightweight check (no global state touched): scan the usual
+ * Blocks[] locations for a chunk that starts with "None". */
+static bool IsPlausibleFNamePool(uint8* P)
+{
+    if (!P || IsBadReadPtr(P)) return false;
+    for (int32 O = 0x40; O <= 0x100; O += 0x8)
+    {
+        if (IsBadReadPtr(P + O)) continue;
+        uint8** Blocks = reinterpret_cast<uint8**>(P + O);
+        if (IsBadReadPtr(Blocks)) continue;
+        if (IsNoneFNameEntryAt(Blocks[0])) return true;
+    }
+    return false;
+}
+
+/* FNamePool decryption probe (Valorant-style games).
+ *
+ * When InitializeNamePool fails, the discovered GNames address usually
+ * points at an encrypted struct, not the real pool — the real pool
+ * pointer is reassembled from fragments inside it (NameArray.h says
+ * Valorant keeps 8-byte fragments around +128..+156). The exact
+ * fragment order / XOR is per-game-version and cannot be guessed from
+ * the PC offsets floating around online (those are x64 RVAs for
+ * VALORANT.exe's DecryptWide/DecryptNonWide — useless on iOS/arm64).
+ *
+ * This probe dumps the raw region and tests every plausible
+ * reassembly, logging only the ones that validate as a real pool
+ * (Blocks[0] -> "None"). Run it once on the target version, read the
+ * log, then write the one winning reassembly into
+ * InitNamePoolDecryption in Generator::InitEngineCore().
+ * All reads are IsBadReadPtr-guarded; nothing here writes memory. */
+static void DumpFNamePoolProbe(uint8* RawAddr)
+{
+    if (!RawAddr || IsBadReadPtr(RawAddr)) return;
+    LogError("FNamePool probe: raw GNames %p is not a usable pool (encrypted / wrong address). Dumping fragments:", (void*)RawAddr);
+    for (int32 O = 0; O < 0x40; O += 8)
+    {
+        if (IsBadReadPtr(RawAddr + O)) continue;
+        LogInfo("  probe [+0x%02X] = 0x%016llX", O, (unsigned long long)*reinterpret_cast<uint64_t*>(RawAddr + O));
+    }
+    uint64_t Frags[5] = {};
+    bool bHaveFrags = true;
+    for (int i = 0; i < 5; i++)
+    {
+        const int32 O = 0x80 + i * 8; // +128, +136, +144, +152, +160
+        if (IsBadReadPtr(RawAddr + O)) { bHaveFrags = false; break; }
+        Frags[i] = *reinterpret_cast<uint64_t*>(RawAddr + O);
+        LogInfo("  probe frag[%d] [+0x%02X] = 0x%016llX", i, O, (unsigned long long)Frags[i]);
+    }
+    if (!bHaveFrags) return;
+    auto TestCandidate = [](const char* Label, uintptr_t Cand)
+    {
+        if (!Cand || IsBadReadPtr((void*)Cand)) return;
+        if (IsPlausibleFNamePool(reinterpret_cast<uint8*>(Cand)))
+            LogSuccess("  probe HIT: %s = %p validates as FNamePool (Blocks[0] -> 'None')", Label, (void*)Cand);
+        if (!IsBadReadPtr((void*)Cand))
+        {
+            const uintptr_t Deref = *reinterpret_cast<uintptr_t*>(Cand);
+            if (Deref && IsPlausibleFNamePool(reinterpret_cast<uint8*>(Deref)))
+                LogSuccess("  probe HIT: *(%s) = %p validates as FNamePool (Blocks[0] -> 'None')", Label, (void*)Deref);
+        }
+    };
+    for (int i = 0; i < 5; i++)
+    {
+        char Label[32];
+        snprintf(Label, sizeof(Label), "frag[%d]", i);
+        TestCandidate(Label, Frags[i]);
+    }
+    TestCandidate("frag[0]^frag[1]", Frags[0] ^ Frags[1]);
+    TestCandidate("frag[0]^frag[1]^frag[2]^frag[3]", Frags[0] ^ Frags[1] ^ Frags[2] ^ Frags[3]);
+    TestCandidate("frag[0]+frag[1]", Frags[0] + Frags[1]);
+}
+
 bool NameArray::TryInit(bool bIsTestOnly)
 {
     uintptr ImageBase = GetModuleBase();
@@ -741,6 +815,8 @@ bool NameArray::TryInit(bool bIsTestOnly)
     //Off::InSDK::NameArray::GNames = 0x0;
     //Settings::Internal::bUseNamePool = false;
 
+    if (bFoundnamePool)
+        DumpFNamePoolProbe(GNamesAddress);
     LogError("The address that was found couldn't be used by the generator, this might be due to GNames-encryption");
 
     return false;
@@ -824,6 +900,8 @@ bool NameArray::TryInit(int32 OffsetOverride, bool bIsNamePool, const char* cons
         }
     }
 
+    if (bFoundnamePool)
+        DumpFNamePoolProbe(GNamesAddress);
     LogError("The address was overwritten, but couldn't be used. This might be due to GNames-encryption.\n");
     return false;
 }
