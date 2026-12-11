@@ -747,6 +747,37 @@ static bool IsPlausibleFNamePool(uint8* P)
  * log, then write the one winning reassembly into
  * InitNamePoolDecryption in Generator::InitEngineCore().
  * All reads are IsBadReadPtr-guarded; nothing here writes memory. */
+/* Page scan for the real FNamePool.
+ *
+ * TryFindNamePool resolves the address the game's code *loads from*
+ * (e.g. `ldr w9, [x9, #0x330]`), which can be a 32-bit field inside the
+ * pool rather than the pool base itself. The 2026-12-11 Valorant Mobile
+ * run proved it: resolved 0x10ac24330, but that address's first qword is
+ * 0, its +0x80..+0xA0 "fragments" are tiny 0x408xx values (not pointer
+ * fragments), and no Blocks[] validates there. The real pool base is
+ * usually on the same 4KB page, so scan every 8-byte-aligned address on
+ * that page for one that validates as a pool (Blocks[0] -> "None").
+ * All reads are IsBadReadPtr-guarded; nothing here writes memory. */
+static uint8* ScanPageForFNamePool(uint8* RawAddr)
+{
+    if (!RawAddr || IsBadReadPtr(RawAddr)) return nullptr;
+    const uintptr_t Page = reinterpret_cast<uintptr_t>(RawAddr) & ~0xFFF;
+    int32 Tested = 0;
+    for (int32 O = 0; O < 0x1000; O += 8)
+    {
+        uint8* Cand = reinterpret_cast<uint8*>(Page + O);
+        if (IsBadReadPtr(Cand)) continue;
+        Tested++;
+        if (IsPlausibleFNamePool(Cand))
+        {
+            LogSuccess("FNamePool page scan HIT: %p (offset %+d from raw GNames %p) validates as FNamePool (Blocks[0] -> 'None')", (void*)Cand, (int32)(Cand - RawAddr), (void*)RawAddr);
+            return Cand;
+        }
+    }
+    LogInfo("FNamePool page scan: no plausible pool on page %p (%d candidates tested)", (void*)Page, Tested);
+    return nullptr;
+}
+
 static void DumpFNamePoolProbe(uint8* RawAddr)
 {
     if (!RawAddr || IsBadReadPtr(RawAddr)) return;
@@ -862,6 +893,20 @@ bool NameArray::TryInit(bool bIsTestOnly)
             /* FNameEntry::Init() was moved into NameArray::InitializeNamePool to avoid duplicated logic */
             return true;
         }
+
+        // The resolved address may be a 32-bit *field* inside the pool
+        // (the game loads it with `ldr w9, [x9, #0x330]`), not the pool
+        // base itself. Scan its page for a real pool and retry before
+        // giving up and dumping the probe.
+        if (uint8* PagePool = ScanPageForFNamePool(DecryptedAddr))
+        {
+            if (NameArray::InitializeNamePool(PagePool))
+            {
+                GNames = PagePool;
+                Settings::Internal::bUseNamePool = true;
+                return true;
+            }
+        }
     }
 
     //GNames = nullptr;
@@ -950,6 +995,20 @@ bool NameArray::TryInit(int32 OffsetOverride, bool bIsNamePool, const char* cons
             Settings::Internal::bUseNamePool = true;
             /* FNameEntry::Init() was moved into NameArray::InitializeNamePool to avoid duplicated logic */
             return true;
+        }
+
+        // The resolved address may be a 32-bit *field* inside the pool
+        // (the game loads it with `ldr w9, [x9, #0x330]`), not the pool
+        // base itself. Scan its page for a real pool and retry before
+        // giving up and dumping the probe.
+        if (uint8* PagePool = ScanPageForFNamePool(DecryptedAddr))
+        {
+            if (NameArray::InitializeNamePool(PagePool))
+            {
+                GNames = PagePool;
+                Settings::Internal::bUseNamePool = true;
+                return true;
+            }
         }
     }
 
