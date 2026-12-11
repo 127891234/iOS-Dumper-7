@@ -606,6 +606,10 @@ bool NameArray::TryFindNamePool()
         uint32_t imm12 = (AddInst >> 10) & 0xFFF;
         return BaseAddr + imm12;
     };
+    auto ResolveARM64AdrpPage = [&](uintptr AdrpAddr, uint32 AdrpInst) -> uintptr {
+        // Same as ResolveARM64Adr with an ADD of immediate 0: just the page.
+        return ResolveARM64Adr(AdrpAddr, AdrpInst, 0x91000000);
+    };
 
     uintptr_t StringRefAddr = FindByStringInAllSections(TEXT("ERROR_NAME_SIZE_EXCEEDED"));
     if (!StringRefAddr)
@@ -616,19 +620,28 @@ bool NameArray::TryFindNamePool()
     }
 
     LogInfo("[NameArray] Found Error String Ref at %p", (void*)StringRefAddr);
-    // Valorant Mobile does NOT use the pattern this used to require:
-    // ADRP X0 + ADD X0, X0 within 0x80 bytes of the string reference.
-    // The register can be any X0-X30, the ADD can sit a few instructions
-    // later, and the load can be further away. So scan a wider window,
-    // accept any register, and log every ADRP seen — a failed run then
-    // still shows what the code actually does instead of just failing.
+    // Valorant Mobile does NOT use the stock ADRP X0 + ADD X0, X0 pattern.
+    // The 2026-12-11 run proved it: after the string ref the code does
+    //   adrp x9, #0x10e6dc000
+    //   ldr  w9, [x9, #0x330]
+    // i.e. ADRP + LDR (unsigned offset), not ADRP + ADD. The register can
+    // be any X0-X30 and the load can sit further away, so scan a wide
+    // window, accept ADRP+ADD *or* ADRP+LDR with any register, and log
+    // every ADRP seen — a failed run then still shows what the code
+    // actually does instead of just failing.
     constexpr int32_t ScanRange   = 0x400;
     constexpr uint32_t MaskADRP = 0x9F000000;
     constexpr uint32_t OpcodeADRP = 0x90000000;
     constexpr uint32_t MaskADD  = 0xFFC00000;
     constexpr uint32_t OpcodeADD  = 0x91000000;
+    // LDR (unsigned offset): 64-bit 0xF9400000, 32-bit 0xB9400000, same mask.
+    // imm12 is scaled by the access size (8 for x, 4 for w).
+    constexpr uint32_t MaskLDR   = 0xFFC00000;
+    constexpr uint32_t OpcodeLDR64 = 0xF9400000;
+    constexpr uint32_t OpcodeLDR32 = 0xB9400000;
 
     int32_t AdrpCount = 0;
+    uintptr_t AdrpAddrs[8] = {};
     for (int i = 4; i < ScanRange; i += 4)
     {
         uintptr_t CurrentAddr = StringRefAddr + i;
@@ -640,11 +653,12 @@ bool NameArray::TryFindNamePool()
             continue;
         const int AdrpRd = GetARM64Reg(Inst);
         if (AdrpRd == 31) continue; // SP, not a GNames pointer
+        if (AdrpCount < 8) AdrpAddrs[AdrpCount] = CurrentAddr;
         AdrpCount++;
-        // ADD imm 0 here just resolves the page the ADRP points at.
-        LogInfo("[NameArray] ADRP #%d at %p: X%d, page %p", AdrpCount, (void*)CurrentAddr, AdrpRd, (void*)ResolveARM64Adr(CurrentAddr, Inst, 0x91000000));
+        const uintptr_t Page = ResolveARM64AdrpPage(CurrentAddr, Inst);
+        LogInfo("[NameArray] ADRP #%d at %p: X%d, page %p", AdrpCount, (void*)CurrentAddr, AdrpRd, (void*)Page);
 
-        // Found potential ADRP. Now check the next 1-4 instructions for the pairing ADD.
+        // Check the next 1-4 instructions for the pairing ADD or LDR.
         for (int k = 4; k <= 16; k += 4)
         {
             uintptr_t NextAddr = CurrentAddr + k;
@@ -652,31 +666,51 @@ bool NameArray::TryFindNamePool()
                 continue;
 
             uint32_t NextInst = *reinterpret_cast<uint32_t*>(NextAddr);
-            // Is this an ADD (immediate) instruction?
-            if ((NextInst & MaskADD) != OpcodeADD)
-                continue;
-            // Destination (Rd) and Source (Rn) must both be the ADRP register.
-            int AddRd = GetARM64Reg(NextInst);
-            int AddRn = (NextInst >> 5) & 0x1F;
-            if (AddRd != AdrpRd || AddRn != AdrpRd)
-                continue;
-
-            // Sequence Matched: Resolve the address
-            uintptr_t ResolvedGNamesAddr = ResolveARM64Adr(CurrentAddr, Inst, NextInst);
-            LogSuccess("Resolved GNames Address: %p (from instruction at %p, X%d)", (void*)ResolvedGNamesAddr, (void*)CurrentAddr, AdrpRd);
-            Off::InSDK::NameArray::GNames = (int32)GetOffset(ResolvedGNamesAddr);
-            LogSuccess("Found NamePool at %p", (void*)ResolvedGNamesAddr);
-            return true;
+            // (a) ADD (immediate): Rd and Rn must both be the ADRP register.
+            if ((NextInst & MaskADD) == OpcodeADD)
+            {
+                int AddRd = GetARM64Reg(NextInst);
+                int AddRn = (NextInst >> 5) & 0x1F;
+                if (AddRd != AdrpRd || AddRn != AdrpRd)
+                    continue;
+                uintptr_t ResolvedGNamesAddr = ResolveARM64Adr(CurrentAddr, Inst, NextInst);
+                LogSuccess("Resolved GNames Address: %p (from instruction at %p, X%d, ADRP+ADD)", (void*)ResolvedGNamesAddr, (void*)CurrentAddr, AdrpRd);
+                Off::InSDK::NameArray::GNames = (int32)GetOffset(ResolvedGNamesAddr);
+                LogSuccess("Found NamePool at %p", (void*)ResolvedGNamesAddr);
+                return true;
+            }
+            // (b) LDR (unsigned offset): base register must be the ADRP register.
+            // The resolved address (page + imm12 * size) is the global the code
+            // reads — for a field load this is a field inside the pool, for a
+            // pointer load it is the pool pointer variable itself. Either way
+            // it is the best candidate we have; TryInit validates it next.
+            if ((NextInst & MaskLDR) == OpcodeLDR64 || (NextInst & MaskLDR) == OpcodeLDR32)
+            {
+                int LdrRn = (NextInst >> 5) & 0x1F;
+                if (LdrRn != AdrpRd)
+                    continue;
+                const uint32_t Imm12 = (NextInst >> 10) & 0xFFF;
+                const uint32_t Scale = ((NextInst & MaskLDR) == OpcodeLDR64) ? 8 : 4;
+                uintptr_t ResolvedGNamesAddr = Page + Imm12 * Scale;
+                LogSuccess("Resolved GNames Address: %p (from instruction at %p, X%d, ADRP+LDR +0x%X)", (void*)ResolvedGNamesAddr, (void*)CurrentAddr, AdrpRd, Imm12 * Scale);
+                Off::InSDK::NameArray::GNames = (int32)GetOffset(ResolvedGNamesAddr);
+                LogSuccess("Found NamePool at %p", (void*)ResolvedGNamesAddr);
+                return true;
+            }
         }
     }
     LogError("TryFindNamePool failed - instruction pattern not found. Saw %d ADRP(s) in 0x%X bytes after the ERROR_NAME_SIZE_EXCEEDED ref at %p; see ADRP lines above.", AdrpCount, ScanRange, (void*)StringRefAddr);
-    // Dump the raw instruction words so the exact sequence can be decoded offline.
-    for (int i = 0; i < 0x80; i += 32)
+    // Dump the instructions around each ADRP found, so the exact sequence
+    // (e.g. what follows the 2nd ADRP) can be decoded offline.
+    for (int a = 0; a < AdrpCount && a < 8; a++)
     {
-        if (IsBadReadPtr(StringRefAddr + i)) continue;
-        uint32_t W[8];
-        for (int j = 0; j < 8; j++) W[j] = *reinterpret_cast<uint32_t*>(StringRefAddr + i + j * 4);
-        LogInfo("[NameArray] code +0x%X: %08X %08X %08X %08X %08X %08X %08X %08X", i, W[0], W[1], W[2], W[3], W[4], W[5], W[6], W[7]);
+        const uintptr_t AdrpAddr = AdrpAddrs[a];
+        LogInfo("[NameArray] code around ADRP #%d at %p:", a + 1, (void*)AdrpAddr);
+        for (int i = -16; i < 32; i += 4)
+        {
+            if (IsBadReadPtr(AdrpAddr + i)) continue;
+            LogInfo("[NameArray]   %+d: %08X", i, *reinterpret_cast<uint32_t*>(AdrpAddr + i));
+        }
     }
     return false;
 }
