@@ -50,10 +50,15 @@ static int32 FindOffsetByIDAPatterns(std::initializer_list<std::pair<const char*
 }
 
 
-void Generator::InitEngineCore()
+bool Generator::InitEngineCore()
 {
 	LogInfo("Initializing Engine Core...");
 	ObjectArray::Init();
+	if (ObjectArray::DEBUGGetGObjects() == nullptr)
+	{
+		LogError("InitEngineCore failed: GObjects not found for this game. Aborting dump, game will keep running.");
+		return false;
+	}
 	/* Per-game FName decryption hooks. Install BEFORE FName::Init.
 	 * Pick whichever match the target game; unused hooks default to identity.
 	 *
@@ -79,8 +84,23 @@ void Generator::InitEngineCore()
 	 * });
 	 *
 	 *   (4) FNamePool pointer indirection — Valorant (UE 4.23+, bIsNamePool == true):
+	 *       The discovered GNames address is an encrypted struct, not the
+	 *       real pool. The real pool pointer is reassembled from 8-byte
+	 *       fragments around +128..+156 of that struct — but the exact
+	 *       order / XOR is per game version, and PC Valorant offsets
+	 *       (DecryptWide/DecryptNonWide RVAs for VALORANT.exe) do NOT
+	 *       apply on iOS/arm64, so don't copy them.
+	 *       How to get the real one: run a dump once with this build.
+	 *       When pool init fails, NameArray logs a "FNamePool probe" with
+	 *       every fragment value and any candidate that validates as a
+	 *       real pool (Blocks[0] -> "None"). Take the winning candidate
+	 *       from the log and install it here, e.g.:
 	 * InitNamePoolDecryption([](uintptr_t Start) -> uintptr_t {
-	 *     // ... reassemble pointer from scattered bytes ...
+	 *     if (!Start || IsBadReadPtr((void*)Start)) return Start;
+	 *     // Replace with the probe's winning reassembly for your version.
+	 *     // Example shape only — do not ship these offsets blind:
+	 *     // uintptr_t Real = *reinterpret_cast<uintptr_t*>(Start + 128);
+	 *     // return IsBadReadPtr((void*)Real) ? Start : Real;
 	 *     return Start;
 	 * });
 	 */
@@ -100,7 +120,14 @@ void Generator::InitEngineCore()
 	Off::InSDK::Text::InitTextOffsets(); //Must be at this position, relies on offsets initialized in Off::InitPE()
 
 	InitSettings();
+	// Note: do NOT abort here on GNames == 0 alone. FName::Init has an
+	// AppendString fallback that can still resolve names even when the
+	// GNames pool/array itself failed to initialize, so a zero offset
+	// does not by itself mean the dump will crash. The GObjects check
+	// above is the hard requirement: without it, InitInternal/Generate
+	// would dereference a null object array.
 	LogSuccess("Engine Core initialized successfully");
+	return true;
 }
 
 void Generator::InitInternal()
